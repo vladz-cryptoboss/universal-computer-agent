@@ -85,6 +85,8 @@ internal static class Native
     [StructLayout(LayoutKind.Sequential)]
     public struct MONITORINFO { public int cbSize; public RECT rcMonitor, rcWork; public uint dwFlags; }
     [DllImport("user32.dll")] public static extern bool GetMonitorInfoW(nint hMonitor, ref MONITORINFO info);
+    [DllImport("user32.dll")] public static extern nint MonitorFromWindow(nint hwnd, uint flags);
+    public const uint MONITOR_DEFAULTTONEAREST = 2;
     [DllImport("shcore.dll")] public static extern int GetDpiForMonitor(nint hMonitor, int dpiType, out uint dpiX, out uint dpiY);
     public const uint MONITORINFOF_PRIMARY = 1;
     public const int MDT_EFFECTIVE_DPI = 0;

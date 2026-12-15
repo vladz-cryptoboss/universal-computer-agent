@@ -774,6 +774,8 @@ public sealed partial class Agent
                     else if (t.Hwnd != 0 && t.Window?.Kind != "menu") Windows.Activate(t.Hwnd, Input);
                     GuardFocus(s, t, action, keys, null, approved);
                     KeysGuarded(s, t, chords, approved);
+                    // Taken by the app before the user's window comes back (see EnterText): else the last keys land there.
+                    Thread.Sleep(Math.Clamp(chords.Count * 20, 60, 300));
                     return ("keys", "");
                 }, ct, keyboard: true, merge: true);
             }
@@ -841,31 +843,37 @@ public sealed partial class Agent
         var focused = t.Element?.Node ?? Uia.FocusedElement(out _);
         bool password = focused?.Has(ElementFlags.Password) ?? false;
         bool multiWord = text.Count(char.IsWhiteSpace) >= 2 || text.Length > 40;
+        string? Value() => t.Element is { } e ? Uia.CurrentValue(e) : Uia.FocusedElement(out _)?.Value;
+        // Did the text land? Read back from the value first, then the text pattern (rich editors), counted against what
+        // was there before: a draft or a retried paste already holding it proves nothing. Null: nothing to read back.
+        Func<bool>? LandedCheck()
+        {
+            if (password || focused?.Has(ElementFlags.CanValue) != true || PasteCheck.Tail(text) is not { } tail) return null;
+            string? Doc() => t.Element is { } te ? Uia.ReadText(te, 8000) : null;
+            int valueBefore = PasteCheck.Count(tail, Value()), docBefore = PasteCheck.Count(tail, Doc());
+            return () => PasteCheck.Count(tail, Value()) > valueBefore || PasteCheck.Count(tail, Doc()) > docBefore;
+        }
         if (method == "paste" || (method is "auto" or "pattern" && multiWord && !password))
         {
-            Func<bool>? pasted = null;
+            var check = LandedCheck();
             bool landed = false;
-            string? Value() => t.Element is { } e ? Uia.CurrentValue(e) : Uia.FocusedElement(out _)?.Value;
-            if (focused?.Has(ElementFlags.CanValue) == true && PasteCheck.Tail(text) is { } tail)
-            {
-                // The input stays held until the text shows up: the value first, then the text pattern (rich editors).
-                // Counted against what was there before: a draft or a retried paste already holding it proves nothing,
-                // and putting the user's clipboard back too early would paste theirs (a password) into the target.
-                string? Doc() => t.Element is { } te ? Uia.ReadText(te, 8000) : null;
-                int valueBefore = PasteCheck.Count(tail, Value()), docBefore = PasteCheck.Count(tail, Doc());
-                pasted = () => landed = PasteCheck.Count(tail, Value()) > valueBefore || PasteCheck.Count(tail, Doc()) > docBefore;
-            }
+            Func<bool>? pasted = check is null ? null : () => landed = check();
             // The user's clipboard could not be saved (another app holds it): type instead of destroying it.
             if (ClipboardPaste.Paste(Input, text, pasted))
             {
                 Dist().ClipboardSwap = true;
-                // Held for the whole read-back wait: the class of mismatch, never the text, to fix the check later.
-                if (pasted is not null && !landed)
+                // An editor that was not ready for the first Ctrl+V (a tab created a moment ago): one more paste, only
+                // after a last look shows the first one did not land late (it would land twice).
+                if (pasted is not null && !landed && !WaitLanded(pasted, 400) && ClipboardPaste.Paste(Input, text, pasted) && !landed)
+                {
                     Journal.Write(new() { ["kind"] = "paste_readback", ["app"] = t.Window?.App, ["class"] = string.IsNullOrEmpty(Value()) ? "empty" : "other" });
+                    throw new UcaException(ErrorCodes.ActionFailed, "pasted twice, but the text did not show up in the target; observe it, then retry or use method:\"keys\"", retryable: true);
+                }
                 return "paste";
             }
             if (method == "paste") throw new UcaException(ErrorCodes.ActionFailed, "clipboard is busy (another app holds it); retry or use method:\"keys\"", retryable: true);
         }
+        var typed = LandedCheck();
         int chunk = Math.Clamp(A.Int(a, "chunk") ?? 40, 1, 1000), delay = Math.Clamp(A.Int(a, "delayMs") ?? 2, 0, 1000),
             pause = Math.Clamp(A.Int(a, "wordPauseMs") ?? (multiWord ? 80 : 0), 0, 1000);
         // A typed Tab moves the focus: what follows it goes to an element nobody judged (a space presses a button there,
@@ -881,7 +889,25 @@ public sealed partial class Agent
             }
             if (parts[i].Length > 0) Input.Text(parts[i], chunk, delay, pause);
         }
+        // SendInput returns before the app has taken the keys: giving the user's window back now would send the last
+        // ones there (live 2026-12-15: the tail of the last word went missing). Held until the text shows up; without a
+        // read-back, a pause that grows with the text.
+        if (typed is not null) WaitLanded(typed, 1500);
+        else Thread.Sleep(Math.Clamp(text.Length * 3, 60, 400));
         return "keys";
+    }
+
+    /// <summary>Polls until <paramref name="landed"/> says yes or the time is up, keeping the shield up meanwhile.</summary>
+    bool WaitLanded(Func<bool> landed, int maxMs)
+    {
+        var until = Environment.TickCount64 + maxMs;
+        while (true)
+        {
+            if (landed()) return true;
+            if (Environment.TickCount64 >= until) return false;
+            Input.Beat();
+            Thread.Sleep(40);
+        }
     }
 
     /// <summary>

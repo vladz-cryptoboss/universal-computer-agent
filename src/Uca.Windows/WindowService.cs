@@ -394,6 +394,21 @@ public sealed class WindowService
 
     public static nint Foreground() => GetAncestor(GetForegroundWindow(), GA_ROOT);
 
+    /// <summary>
+    /// The window covers its whole monitor and has no caption: full screen (a video, F11, a borderless game). A maximized
+    /// window keeps its caption, also with an auto-hidden taskbar where it covers the monitor too. Unreadable: true, so
+    /// a doubt keeps the full-screen refusal.
+    /// </summary>
+    public static bool IsFullScreen(nint h)
+    {
+        if (h == 0) return false;
+        if ((GetWindowLongPtrW(h, GWL_STYLE) & WS_CAPTION) == WS_CAPTION) return false;
+        var mi = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
+        if (!GetWindowRect(h, out var r) || !GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), ref mi)) return true;
+        var m = mi.rcMonitor;
+        return r.Left <= m.Left && r.Top <= m.Top && r.Right >= m.Right && r.Bottom >= m.Bottom;
+    }
+
     /// <summary>A window of UCA's own process (its tray host, the confirmation dialog): never a target, never the user's.</summary>
     public static bool IsOwn(nint h) => h != 0 && GetWindowThreadProcessId(h, out uint pid) != 0 && pid == (uint)Environment.ProcessId;
 

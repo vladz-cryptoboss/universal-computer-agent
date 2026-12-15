@@ -615,7 +615,9 @@ public sealed partial class Agent
         // A window switch is activity too (Alt goes up long after the last key press): UCA's target coming to the front
         // right after it would pass for the user's pick.
         long now = Environment.TickCount64, idle = Math.Min(now - UserLastInputTick(), now - Ui.Focus.LastSwitchTick);
+        var notification = WindowService.Notification();
         return new PresenceFacts(idle, Ui.Held.FirstHeld(), elevated, onDesktop,
-            onDesktop ? Windows.InputHelperVisible() : null, WindowService.Notification());
+            onDesktop ? Windows.InputHelperVisible() : null, notification,
+            ForegroundFullScreen: notification != UserNotification.Busy || WindowService.IsFullScreen(fg));
     }
 }

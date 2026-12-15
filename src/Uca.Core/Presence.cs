@@ -27,8 +27,11 @@ public readonly record struct PresenceVerdict(Admission Admission, string? Code,
 /// <param name="OnInputDesktop">The default desktop takes input (false: locked, UAC prompt, Ctrl+Alt+Del screen).</param>
 /// <param name="InputHelper">A visible on-screen keyboard, touch keyboard, voice typing or IME candidate window, or null.</param>
 /// <param name="Notification">SHQueryUserNotificationState: a full-screen game, video or presentation, a screen saver.</param>
+/// <param name="ForegroundFullScreen">The window in front covers its whole monitor without a caption. Windows says
+/// <see cref="UserNotification.Busy"/> for a full-screen window on any monitor, also when the user works in another
+/// window on another monitor; only a full-screen window in front is pulled out of full screen by a focus change.</param>
 public readonly record struct PresenceFacts(long IdleMs, string? Held, bool ElevatedForeground, bool OnInputDesktop, string? InputHelper,
-    UserNotification Notification = UserNotification.AcceptsNotifications);
+    UserNotification Notification = UserNotification.AcceptsNotifications, bool ForegroundFullScreen = true);
 
 /// <summary>QUERY_USER_NOTIFICATION_STATE values.</summary>
 public enum UserNotification
@@ -90,7 +93,10 @@ public static class Presence
         // Injected input would end the screen saver: the user is away, nothing to collide with, but nothing to show them.
         if (f.Notification == UserNotification.NotPresent) return Wait("the screen saver was on or the session was away");
         // Taking the focus would pull a game out of full screen or stop a slideshow; background actions still work.
-        if (f.Notification is UserNotification.Busy or UserNotification.D3DFullScreen or UserNotification.Presentation)
+        // Busy alone: a borderless full-screen window (a video in a browser) that is not in front keeps its full screen
+        // when another window takes the focus, so only one in front refuses. D3D exclusive and slideshows always do.
+        if (f.Notification is UserNotification.D3DFullScreen or UserNotification.Presentation
+            || f.Notification == UserNotification.Busy && f.ForegroundFullScreen)
             return new(Admission.Refuse, ErrorCodes.UserBusy,
                 $"the user is in a full-screen {(f.Notification == UserNotification.Presentation ? "presentation" : "app (a game or video)")}: this step needs the real keyboard/mouse and would pull it out. Background (pattern) actions still work; retry later or ask them");
         if (f.InputHelper is { } h)

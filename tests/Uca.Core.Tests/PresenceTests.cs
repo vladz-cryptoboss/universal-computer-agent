@@ -46,6 +46,20 @@ public class PresenceTests
         Assert.Contains("Background", v.Reason);
     }
 
+    [Fact]
+    public void AFullScreenVideoOnAnotherMonitorDoesNotRefuse()
+    {
+        // Windows says Busy while a browser plays a video full screen on monitor 1, and the user works in a window on
+        // monitor 2: a burst there does not pull the video out of full screen (live 2026-12-15).
+        Assert.Equal(Admission.Admit, Presence.Decide(Quiet with { Notification = UserNotification.Busy, ForegroundFullScreen = false }).Admission);
+    }
+
+    [Theory]
+    [InlineData(UserNotification.D3DFullScreen)]
+    [InlineData(UserNotification.Presentation)]
+    public void ExclusiveFullScreenAndSlideshowsRefuseWhateverIsInFront(UserNotification n) =>
+        Assert.Equal(Admission.Refuse, Presence.Decide(Quiet with { Notification = n, ForegroundFullScreen = false }).Admission);
+
     [Theory]
     [InlineData(UserNotification.AcceptsNotifications)]
     [InlineData(UserNotification.QuietTime)]
