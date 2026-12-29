@@ -30,6 +30,18 @@ public static class PasteCheck
 
     public static bool Landed(string tail, string? readBack) => Count(tail, readBack) > 0;
 
+    /// <summary>The same text, line breaks aside: editors read back \r (RichEdit) or \r\n where \n was written.</summary>
+    public static bool SameText(string? a, string? b) => Lines(a) == Lines(b);
+
+    static string Lines(string? s) => (s ?? "").Replace("\r\n", "\n").Replace('\r', '\n');
+
+    /// <summary>
+    /// The field reads back exactly as before the paste (value and text pattern): nothing landed at all, so pasting
+    /// again cannot double the text. Any change, however rewritten, means the paste landed in some form.
+    /// </summary>
+    public static bool Unchanged(string? valueBefore, string? docBefore, string? valueNow, string? docNow) =>
+        (valueBefore ?? "") == (valueNow ?? "") && (docBefore ?? "") == (docNow ?? "");
+
     /// <summary>How often the tail occurs in the read-back (a paste landed when this grew).</summary>
     public static int Count(string tail, string? readBack)
     {

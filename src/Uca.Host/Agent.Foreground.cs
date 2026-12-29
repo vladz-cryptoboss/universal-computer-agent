@@ -68,6 +68,35 @@ public sealed partial class Agent
         }
     }
 
+    /// <summary>
+    /// A window started in the background (<paramref name="user"/> is in full screen) must not stay in front: gives the
+    /// focus back and holds it for a moment, as apps activate themselves late too. Ends at once if the user switched
+    /// windows since <paramref name="started"/> or a third app is in front: that is not the launch's doing.
+    /// </summary>
+    /// <returns>False: the launched window is in front still (the user picked it, or their window refused the focus).</returns>
+    bool KeepBehind(WindowInfo launched, nint user, long started)
+    {
+        EnterFocus();
+        try
+        {
+            Ui.Focus.NoteActed(launched.Pid); // coming to the front later, it is the focus guard's to send back
+            if (user != 0) GiveBack(user, 350, stop: () =>
+            {
+                if (Ui.Focus.LastSwitchTick > started) return true;
+                var fg = WindowService.Foreground();
+                return fg != 0 && fg != user && Windows.Describe(fg)?.Pid != launched.Pid;
+            });
+            // In a game the user's keys never pause: the tracker may have taken the new window for their choice.
+            if (user != 0 && WindowService.Foreground() == user) Ui.Focus.Reset(user);
+            return WindowService.Foreground() != (nint)launched.Handle;
+        }
+        finally
+        {
+            ExitFocus();
+            Ui.RecheckSteal();
+        }
+    }
+
     void GiveBackLoop(nint user, int minMs, Func<bool>? stop)
     {
         long now = Environment.TickCount64, minUntil = now + minMs, giveUp = now + 1500, stableSince = 0;

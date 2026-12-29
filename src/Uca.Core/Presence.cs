@@ -111,6 +111,18 @@ public static class Presence
 
     static PresenceVerdict Wait(string reason) => new(Admission.Wait, ErrorCodes.UserActive, reason);
 
+    /// <summary>A verdict's reason without its advice: "the user is in a full-screen app (a game or video)".</summary>
+    public static string ShortReason(in PresenceVerdict v) => v.Reason.Split(':', 2)[0];
+
+    /// <summary>
+    /// A window is full screen when it covers its whole monitor, unless it is a maximized window with its caption: that
+    /// one covers the monitor too when the taskbar hides itself. A full-screen window that keeps its caption bits (some
+    /// games and players) or a maximized one without a caption (F11 from maximized) still counts.
+    /// </summary>
+    public static bool IsFullScreen(bool hasCaption, bool maximized, (int L, int T, int R, int B) window, (int L, int T, int R, int B) monitor) =>
+        window.L <= monitor.L && window.T <= monitor.T && window.R >= monitor.R && window.B >= monitor.B
+        && !(maximized && hasCaption);
+
     /// <summary>
     /// Names a window through which the user is entering text right now (it has to be visible and uncloaked: the
     /// Windows side checks that), or null. Class names as the shells and IMEs register them.

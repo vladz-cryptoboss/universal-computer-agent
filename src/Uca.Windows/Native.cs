@@ -86,6 +86,17 @@ internal static class Native
     public struct MONITORINFO { public int cbSize; public RECT rcMonitor, rcWork; public uint dwFlags; }
     [DllImport("user32.dll")] public static extern bool GetMonitorInfoW(nint hMonitor, ref MONITORINFO info);
     [DllImport("user32.dll")] public static extern nint MonitorFromWindow(nint hwnd, uint flags);
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct SHELLEXECUTEINFOW
+    {
+        public int cbSize; public uint fMask; public nint hwnd;
+        public string? lpVerb, lpFile, lpParameters, lpDirectory;
+        public int nShow; public nint hInstApp, lpIDList; public string? lpClass; public nint hkeyClass; public uint dwHotKey;
+        public nint hIconOrMonitor, hProcess;
+    }
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern bool ShellExecuteExW(ref SHELLEXECUTEINFOW info);
+    public const uint SEE_MASK_NOASYNC = 0x100, SEE_MASK_FLAG_NO_UI = 0x400;
+    public static readonly nint HWND_BOTTOM = 1;
     public const uint MONITOR_DEFAULTTONEAREST = 2;
     [DllImport("shcore.dll")] public static extern int GetDpiForMonitor(nint hMonitor, int dpiType, out uint dpiX, out uint dpiY);
     public const uint MONITORINFOF_PRIMARY = 1;

@@ -47,12 +47,35 @@ public class PresenceTests
     }
 
     [Fact]
+    public void TheShortReasonDropsTheAdvice()
+    {
+        var v = Presence.Decide(Quiet with { Notification = UserNotification.Busy });
+        Assert.Equal("the user is in a full-screen app (a game or video)", Presence.ShortReason(v));
+    }
+
+    [Fact]
     public void AFullScreenVideoOnAnotherMonitorDoesNotRefuse()
     {
         // Windows says Busy while a browser plays a video full screen on monitor 1, and the user works in a window on
         // monitor 2: a burst there does not pull the video out of full screen (live 2026-12-15).
         Assert.Equal(Admission.Admit, Presence.Decide(Quiet with { Notification = UserNotification.Busy, ForegroundFullScreen = false }).Admission);
     }
+
+    static readonly (int, int, int, int) Monitor = (0, 0, 2560, 1440);
+
+    [Theory]
+    // A browser video or F11: no caption, covers the monitor.
+    [InlineData(false, false, 0, 0, 2560, 1440, true)]
+    // A game keeping its caption bits while it covers the monitor.
+    [InlineData(true, false, 0, 0, 2560, 1440, true)]
+    // F11 from a maximized window: maximized, no caption.
+    [InlineData(false, true, -8, -8, 2568, 1448, true)]
+    // Maximized with an auto-hidden taskbar (live 2026-12-15: Chrome -8,-8,2568,1448): not full screen.
+    [InlineData(true, true, -8, -8, 2568, 1448, false)]
+    // A borderless window smaller than the monitor.
+    [InlineData(false, false, 0, 0, 1920, 1080, false)]
+    public void FullScreenIsJudgedByGeometryNotTheCaptionAlone(bool caption, bool maximized, int l, int t, int r, int b, bool expected) =>
+        Assert.Equal(expected, Presence.IsFullScreen(caption, maximized, (l, t, r, b), Monitor));
 
     [Theory]
     [InlineData(UserNotification.D3DFullScreen)]

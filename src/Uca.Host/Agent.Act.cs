@@ -666,8 +666,24 @@ public sealed partial class Agent
                     break;
                 }
                 if (body.Length == text.Length) return ("value", ValueSuffix(e));
-                await Foreground(() => { FocusForTyping(t); Input.Keys(KeySyntax.Parse("Enter")); return 0; }, ct, keyboard: true, merge: true);
+                // Settled before the give-back: an Enter taken after it would press it in the user's window (send their message).
+                await Foreground(() => { FocusForTyping(t); Input.Keys(KeySyntax.Parse("Enter")); SettleKeys(1); return 0; }, ct, keyboard: true, merge: true);
                 return ("value+enter", ValueSuffix(e));
+            }
+            // The real keyboard is refused now (a full-screen app in front, an on-screen keyboard): a document or field
+            // that takes a value gets the text in the background, appended at the end (the caret cannot be honoured
+            // without keys). Said so in the result. Anything else falls through to the refusal below.
+            case "type" when e is not null && method is "auto" or "pattern" && n!.Has(ElementFlags.CanValue)
+                             && !n.Has(ElementFlags.ReadOnly) && !n.Has(ElementFlags.Password) && KeyboardRefused() is { } busy:
+            {
+                var text = (A.Str(a, "text") ?? throw new UcaException(ErrorCodes.BadArgs, "type needs text")).Replace("\r", "");
+                var before = Uia.CurrentValue(e) ?? "";
+                var expected = (A.Bool(a, "clear") ? "" : before) + text;
+                Quietly(() => Uia.SetValue(e, expected));
+                if (PasteCheck.SameText(Uia.CurrentValue(e), expected))
+                    return ("value", $" (keyboard refused, {busy}: written in the background at the end of the text){ValueSuffix(e)}");
+                if (!PasteCheck.SameText(Uia.CurrentValue(e), before)) Quietly(() => Uia.SetValue(e, before)); // half-applied: undo
+                break;
             }
             case "scroll" when e is not null && (A.Int(a, "dy") ?? 0) == 0 && (A.Int(a, "dx") ?? 0) == 0:
                 return Uia.TryScrollIntoView(e) ? ("uia", "") : throw new UcaException(ErrorCodes.NotInteractable, "cannot scroll element into view");
@@ -689,7 +705,26 @@ public sealed partial class Agent
                 // is journaled, with the live foreground-lock timeout, as a sample for it.
                 long idleMs = 0, ms = 0;
                 bool tookFocus = false;
-                var win = await Foreground(() =>
+                // The keyboard is refused (a full-screen app in front): started without a burst, not activated, its window
+                // at the bottom of the stack; an app that activates itself anyway hands the focus straight back.
+                var busy = KeyboardRefused();
+                WindowInfo? win;
+                if (busy is not null)
+                {
+                    idleMs = Environment.TickCount64 - UserLastInputTick();
+                    var sw = Stopwatch.StartNew();
+                    nint user = NotOwn(WindowService.Foreground());
+                    long started = Environment.TickCount64;
+                    win = Windows.Launch(plan, A.Int(a, "timeoutMs") ?? 15000, background: (w, fresh) =>
+                    {
+                        tookFocus = WindowService.Foreground() == (nint)w.Handle;
+                        // Another app's old window in front after a switch or a click: the user went there, not the launch.
+                        if (!fresh && w.App != plan.App && Math.Max(Ui.Focus.LastSwitchTick, Monitor.LastClickTick) > started) return false;
+                        return user != (nint)w.Handle && KeepBehind(w, user, started);
+                    });
+                    ms = sw.ElapsedMilliseconds;
+                }
+                else win = await Foreground(() =>
                 {
                     // Since the user's last input, also what the hooks never see (touchpad scrolling, input before the daemon started).
                     idleMs = Environment.TickCount64 - UserLastInputTick();
@@ -703,6 +738,7 @@ public sealed partial class Agent
                 Journal.Write(new()
                 {
                     ["kind"] = "launch", ["app"] = plan.App, ["via"] = plan.AppsFolder ? "appsfolder" : "shell", ["window"] = win is not null,
+                    ["background"] = busy is not null,
                     ["ms"] = ms, ["tookFocus"] = tookFocus, ["front"] = win is not null && WindowService.Foreground() == (nint)win.Handle,
                     ["userIdleMs"] = idleMs, ["fgLockMs"] = WindowService.ForegroundLockTimeout(),
                 });
@@ -711,7 +747,9 @@ public sealed partial class Agent
                 NoteWindow(win);
                 // The new window becomes the session's working window: later keys/text without a target go there.
                 SetSessionWindow(s, (nint)win.Handle);
-                var note = WindowService.Foreground() != (nint)win.Handle ? " (opened behind the user's window; window op activate to show it)" : "";
+                var note = WindowService.Foreground() == (nint)win.Handle ? ""
+                    : busy is not null ? $" (keyboard refused, {busy}: started in the background, under the user's windows; pattern actions work on it)"
+                    : " (opened behind the user's window; window op activate to show it)";
                 return ("shell", note + "\n" + Format.Window(Windows.Describe((nint)win.Handle) ?? win));
             }
             case "window":
@@ -749,7 +787,7 @@ public sealed partial class Agent
                 {
                     FocusForTyping(t);
                     GuardFocus(s, t, action, null, text, approved);
-                    if (A.Bool(a, "clear")) Input.Keys(KeySyntax.Parse("Ctrl+A Backspace"));
+                    if (A.Bool(a, "clear")) ClearField(t);
                     return (EnterText(s, t, text, a, approved), ValueSuffix(e));
                 }, ct, shieldMs: 4000, keyboard: true, merge: true);
             }
@@ -760,7 +798,7 @@ public sealed partial class Agent
                 {
                     FocusForTyping(t);
                     GuardFocus(s, t, action, null, text, approved);
-                    Input.Keys(KeySyntax.Parse("Ctrl+A Backspace"));
+                    ClearField(t);
                     return (EnterText(s, t, text, a, approved), ValueSuffix(e));
                 }, ct, shieldMs: 4000, keyboard: true, merge: true);
             }
@@ -774,8 +812,7 @@ public sealed partial class Agent
                     else if (t.Hwnd != 0 && t.Window?.Kind != "menu") Windows.Activate(t.Hwnd, Input);
                     GuardFocus(s, t, action, keys, null, approved);
                     KeysGuarded(s, t, chords, approved);
-                    // Taken by the app before the user's window comes back (see EnterText): else the last keys land there.
-                    Thread.Sleep(Math.Clamp(chords.Count * 20, 60, 300));
+                    SettleKeys(chords.Sum(c => c.Repeat));
                     return ("keys", "");
                 }, ct, keyboard: true, merge: true);
             }
@@ -844,36 +881,52 @@ public sealed partial class Agent
         bool password = focused?.Has(ElementFlags.Password) ?? false;
         bool multiWord = text.Count(char.IsWhiteSpace) >= 2 || text.Length > 40;
         string? Value() => t.Element is { } e ? Uia.CurrentValue(e) : Uia.FocusedElement(out _)?.Value;
-        // Did the text land? Read back from the value first, then the text pattern (rich editors), counted against what
-        // was there before: a draft or a retried paste already holding it proves nothing. Null: nothing to read back.
-        Func<bool>? LandedCheck()
-        {
-            if (password || focused?.Has(ElementFlags.CanValue) != true || PasteCheck.Tail(text) is not { } tail) return null;
-            string? Doc() => t.Element is { } te ? Uia.ReadText(te, 8000) : null;
-            int valueBefore = PasteCheck.Count(tail, Value()), docBefore = PasteCheck.Count(tail, Doc());
-            return () => PasteCheck.Count(tail, Value()) > valueBefore || PasteCheck.Count(tail, Doc()) > docBefore;
-        }
+        string? Doc() => t.Element is { } te ? Uia.ReadText(te, 8000) : null;
+        bool readable = !password && focused?.Has(ElementFlags.CanValue) == true;
         if (method == "paste" || (method is "auto" or "pattern" && multiWord && !password))
         {
-            var check = LandedCheck();
+            // Did the text land? Read back from the value first, then the text pattern (rich editors), counted against
+            // what was there before: a draft or a retried paste already holding it proves nothing.
+            Func<bool>? pasted = null;
             bool landed = false;
-            Func<bool>? pasted = check is null ? null : () => landed = check();
+            string? valueBefore = null, docBefore = null;
+            if (readable && PasteCheck.Tail(text) is { } tail)
+            {
+                valueBefore = Value();
+                docBefore = Doc();
+                int vb = PasteCheck.Count(tail, valueBefore), db = PasteCheck.Count(tail, docBefore);
+                pasted = () => landed = PasteCheck.Count(tail, Value()) > vb || PasteCheck.Count(tail, Doc()) > db;
+            }
             // The user's clipboard could not be saved (another app holds it): type instead of destroying it.
             if (ClipboardPaste.Paste(Input, text, pasted))
             {
                 Dist().ClipboardSwap = true;
-                // An editor that was not ready for the first Ctrl+V (a tab created a moment ago): one more paste, only
-                // after a last look shows the first one did not land late (it would land twice).
-                if (pasted is not null && !landed && !WaitLanded(pasted, 400) && ClipboardPaste.Paste(Input, text, pasted) && !landed)
+                if (pasted is not null && !landed && !WaitLanded(pasted, 400))
                 {
-                    Journal.Write(new() { ["kind"] = "paste_readback", ["app"] = t.Window?.App, ["class"] = string.IsNullOrEmpty(Value()) ? "empty" : "other" });
-                    throw new UcaException(ErrorCodes.ActionFailed, "pasted twice, but the text did not show up in the target; observe it, then retry or use method:\"keys\"", retryable: true);
+                    // Apps rewrite text as it lands (Qt, Electron, rich editors) and the read-back can miss a paste that
+                    // worked: pasted again only when the field did not change at all (an editor not ready yet, a tab
+                    // created a moment ago). Anything changed: it landed in some form, journaled as before.
+                    if (!PasteCheck.Unchanged(valueBefore, docBefore, Value(), Doc()))
+                        Journal.Write(new() { ["kind"] = "paste_readback", ["app"] = t.Window?.App, ["class"] = "other" });
+                    else if (!ClipboardPaste.Paste(Input, text, pasted) || !landed && PasteCheck.Unchanged(valueBefore, docBefore, Value(), Doc()))
+                    {
+                        Journal.Write(new() { ["kind"] = "paste_readback", ["app"] = t.Window?.App, ["class"] = "empty" });
+                        // Nothing landed twice over: a retry cannot double it.
+                        throw new UcaException(ErrorCodes.ActionFailed, "pasted twice, but the target did not change; observe it, then retry or use method:\"keys\"", retryable: true);
+                    }
                 }
                 return "paste";
             }
             if (method == "paste") throw new UcaException(ErrorCodes.ActionFailed, "clipboard is busy (another app holds it); retry or use method:\"keys\"", retryable: true);
         }
-        var typed = LandedCheck();
+        // Read back for typed text too. Not past a Tab: the rest goes to another field, so the read-back field never
+        // shows the tail (a fixed pause then).
+        Func<bool>? typed = null;
+        if (readable && !text.Contains('\t') && PasteCheck.Tail(text) is { } typedTail)
+        {
+            int vb = PasteCheck.Count(typedTail, Value()), db = PasteCheck.Count(typedTail, Doc());
+            typed = () => PasteCheck.Count(typedTail, Value()) > vb || PasteCheck.Count(typedTail, Doc()) > db;
+        }
         int chunk = Math.Clamp(A.Int(a, "chunk") ?? 40, 1, 1000), delay = Math.Clamp(A.Int(a, "delayMs") ?? 2, 0, 1000),
             pause = Math.Clamp(A.Int(a, "wordPauseMs") ?? (multiWord ? 80 : 0), 0, 1000);
         // A typed Tab moves the focus: what follows it goes to an element nobody judged (a space presses a button there,
@@ -892,10 +945,37 @@ public sealed partial class Agent
         // SendInput returns before the app has taken the keys: giving the user's window back now would send the last
         // ones there (live 2026-12-15: the tail of the last word went missing). Held until the text shows up; without a
         // read-back, a pause that grows with the text.
-        if (typed is not null) WaitLanded(typed, 1500);
-        else Thread.Sleep(Math.Clamp(text.Length * 3, 60, 400));
+        // Not shown in time: said so (never retyped here, part of it may be in), for the agent to look before retrying.
+        if (typed is not null) return WaitLanded(typed, 1500) ? "keys" : "keys(unconfirmed)";
+        SettleKeys(text.Length);
         return "keys";
     }
+
+    /// <summary>
+    /// After keys of a keyboard burst: SendInput returns before the app took them, and the burst's give-back would send
+    /// the last ones to the user's window. A pause that grows with the number of keys.
+    /// </summary>
+    static void SettleKeys(int keys) => Thread.Sleep(Math.Clamp(keys * 3, 60, 400));
+
+    /// <summary>
+    /// Ctrl+A Backspace before new text: waited for until the field shows it empty, so a read-back taken next does not
+    /// count the old text (the same text again would never look landed). Without a value to read: a pause.
+    /// </summary>
+    void ClearField(Target t)
+    {
+        Input.Keys(KeySyntax.Parse("Ctrl+A Backspace"));
+        var node = t.Element?.Node ?? Uia.FocusedElement(out _);
+        if (node?.Has(ElementFlags.CanValue) != true || node.Has(ElementFlags.Password)) { SettleKeys(4); return; }
+        string? Value() => t.Element is { } e ? Uia.CurrentValue(e) : Uia.FocusedElement(out _)?.Value;
+        WaitLanded(() => string.IsNullOrEmpty(Value()), 500);
+    }
+
+    /// <summary>
+    /// Why the real keyboard/mouse is refused right now (a full-screen app in front, an on-screen keyboard in use), or
+    /// null: steps that have a background way take it instead of failing with USER_BUSY.
+    /// </summary>
+    string? KeyboardRefused() =>
+        Presence.Decide(PresenceNow()) is { Admission: Admission.Refuse, Code: ErrorCodes.UserBusy } v ? Presence.ShortReason(v) : null;
 
     /// <summary>Polls until <paramref name="landed"/> says yes or the time is up, keeping the shield up meanwhile.</summary>
     bool WaitLanded(Func<bool> landed, int maxMs)

@@ -395,18 +395,17 @@ public sealed class WindowService
     public static nint Foreground() => GetAncestor(GetForegroundWindow(), GA_ROOT);
 
     /// <summary>
-    /// The window covers its whole monitor and has no caption: full screen (a video, F11, a borderless game). A maximized
-    /// window keeps its caption, also with an auto-hidden taskbar where it covers the monitor too. Unreadable: true, so
-    /// a doubt keeps the full-screen refusal.
+    /// The window is full screen (<see cref="Presence.IsFullScreen"/>): a video, F11, a borderless game. Unreadable: true,
+    /// so a doubt keeps the full-screen refusal.
     /// </summary>
     public static bool IsFullScreen(nint h)
     {
         if (h == 0) return false;
-        if ((GetWindowLongPtrW(h, GWL_STYLE) & WS_CAPTION) == WS_CAPTION) return false;
         var mi = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
         if (!GetWindowRect(h, out var r) || !GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), ref mi)) return true;
         var m = mi.rcMonitor;
-        return r.Left <= m.Left && r.Top <= m.Top && r.Right >= m.Right && r.Bottom >= m.Bottom;
+        bool caption = (GetWindowLongPtrW(h, GWL_STYLE) & WS_CAPTION) == WS_CAPTION;
+        return Presence.IsFullScreen(caption, IsZoomed(h), (r.Left, r.Top, r.Right, r.Bottom), (m.Left, m.Top, m.Right, m.Bottom));
     }
 
     /// <summary>A window of UCA's own process (its tray host, the confirmation dialog): never a target, never the user's.</summary>
@@ -785,16 +784,26 @@ public sealed class WindowService
     /// Starts a resolved plan, then waits for a new (or newly focused) top-level window. Returns null if nothing showed
     /// up within the timeout, or once <paramref name="keepWaiting"/> says the burst's shield cannot hold any longer.
     /// </summary>
-    public WindowInfo? Launch(LaunchPlan plan, int timeoutMs, Func<bool>? keepWaiting = null)
+    /// <param name="background">Started without a burst (the user is in full screen): asked to show without activating
+    /// (SW_SHOWNOACTIVATE), and the new window goes to the bottom of the stack, so it covers nothing of the user's.
+    /// Packaged apps ignore the request and the foreground lock does not stop them (live 2026-12-29: Notepad came up over
+    /// a full-screen video), so this is called with the window (and whether it is new) as soon as it is found, to give the focus back; false = the
+    /// user picked that window themselves, it stays where it is.</param>
+    public WindowInfo? Launch(LaunchPlan plan, int timeoutMs, Func<bool>? keepWaiting = null, Func<WindowInfo, bool, bool>? background = null)
     {
         var before = new HashSet<long>(List().Select(w => w.Handle));
         var fgBefore = GetForegroundWindow();
         var expectedName = plan.App;
-        if (plan.AppsFolder)
-            Process.Start(new ProcessStartInfo("explorer.exe", $"shell:AppsFolder\\{plan.Target}") { UseShellExecute = true });
-        else
-            Process.Start(new ProcessStartInfo(plan.Target, plan.Args ?? "") { UseShellExecute = true });
+        var (file, args) = plan.AppsFolder ? ("explorer.exe", $"shell:AppsFolder\\{plan.Target}") : (plan.Target, plan.Args ?? "");
+        if (background is not null) StartNoActivate(file, args);
+        else Process.Start(new ProcessStartInfo(file, args) { UseShellExecute = true });
 
+        WindowInfo Found(WindowInfo w, bool fresh)
+        {
+            if (background?.Invoke(w, fresh) == true)
+                SetWindowPos((nint)w.Handle, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            return w;
+        }
         var sw = Stopwatch.StartNew();
         WindowInfo? fallback = null;
         while (sw.ElapsedMilliseconds < timeoutMs && keepWaiting?.Invoke() != false)
@@ -803,13 +812,26 @@ public sealed class WindowService
             var now = List();
             var fresh = now.Where(w => !before.Contains(w.Handle)).ToList();
             var best = fresh.FirstOrDefault(w => w.App == expectedName) ?? fresh.FirstOrDefault(w => w.Kind == "app");
-            if (best is not null) return WaitTitled(best);
+            if (best is not null) return WaitTitled(Found(best, true)); // the focus first: a title can take half a second
             var fg = GetForegroundWindow();
             if (fg != fgBefore && fg != 0)
                 fallback = now.FirstOrDefault(w => w.Handle == GetAncestor(fg, GA_ROOT));
-            if (fallback is not null && sw.ElapsedMilliseconds > 1500) return fallback; // single-instance app re-focused
+            // A single-instance app re-focused. Over a full-screen app it must not stay in front that long.
+            int settle = background is not null && fallback?.App == expectedName ? 300 : 1500;
+            if (fallback is not null && sw.ElapsedMilliseconds > settle) return Found(fallback, false);
         }
-        return fallback;
+        return fallback is null ? null : Found(fallback, false);
+    }
+
+    static void StartNoActivate(string file, string args)
+    {
+        var info = new SHELLEXECUTEINFOW
+        {
+            cbSize = Marshal.SizeOf<SHELLEXECUTEINFOW>(), fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+            lpVerb = "open", lpFile = file, lpParameters = args.Length > 0 ? args : null, nShow = SW_SHOWNOACTIVATE,
+        };
+        if (!ShellExecuteExW(ref info))
+            throw new UcaException(ErrorCodes.ActionFailed, $"could not start {file} (error {Marshal.GetLastWin32Error()})");
     }
 
     WindowInfo WaitTitled(WindowInfo w)
